@@ -1,28 +1,6 @@
-// Nonogram solver — line solving (exact DP over block placements) + full
-// probing + depth-first search, under a deterministic work budget.
-//
-// One run answers a whole set of puzzles: it reads /input/<id>/puzzle.txt and
-// writes /output/<id>/solution.txt ('#' filled, '.' empty). Work is counted
-// in line solves, never in wall-clock time, so two runs on the same set write
-// the same bytes. No network, no randomness, no environment input.
-//
-// Method:
-//   1. solveLine: for one line, forward/backward DP over the clue's blocks
-//      finds every placement consistent with the known cells, then writes
-//      the cells all placements agree on (filled where every placement has
-//      a block, empty where no placement has one). Contradiction when no
-//      placement fits.
-//   2. lineSolve: solveLine over every row and column to a fixed point.
-//   3. probe: at a stuck grid, try every unknown cell both ways; a value
-//      that contradicts is ruled out, and the cells both trials agree on
-//      are kept. Repeats until a full pass moves nothing.
-//   4. search: depth-first search, probing at every node, branching on
-//      the first unknown cell of the most constrained line, filled
-//      first.
-// Puzzles are attempted smallest first so cheap points are banked before
-// the shared work budget goes to the big ones. A puzzle the budget runs
-// out on is answered with its line-solved partial grid (unknowns empty),
-// which is always a validly formatted answer.
+// Nonogram solver: exact line DP + full probing + lookahead DFS, under a
+// deterministic work budget (line solves, never the clock). Reads
+// /input/<id>/puzzle.txt, writes /output/<id>/solution.txt ('#'/'.').
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -30,13 +8,11 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// Total line solves for the whole set. Calibrated on the practice set so
-// the slowest local execution stays well inside the 60 s wall budget.
-const TOTAL_BUDGET = 3000000;
+// Total line solves for the whole set.
+const BUDGET = 3000000;
 
-/** Scratch buffers for solveLine, reused across every call of one search
- *  (a line solve allocates nothing of its own). */
-function makeScratch(pz) {
+/** Scratch buffers for solveLn, reused across one search. */
+function scratch(pz) {
   const maxL = Math.max(pz.w, pz.h);
   let maxK = 0;
   for (const c of [...pz.rows, ...pz.cols]) if (c.length > maxK) maxK = c.length;
@@ -50,10 +26,8 @@ function makeScratch(pz) {
   };
 }
 
-/** One line solved exactly. `line` holds UNKNOWN/FILLED/EMPTY cells, `clue`
- *  the block lengths. Writes the cells every consistent placement agrees
- *  on into `out`. Returns false when no placement fits. */
-function solveLine(line, clue, out, S) {
+/** One line solved exactly: writes the cells every consistent placement agrees on into `out`; false when none fits. */
+function solveLn(line, clue, out, S) {
   const L = line.length;
   const k = clue.length;
   const W1 = L + 1;
@@ -144,7 +118,7 @@ function solveLine(line, clue, out, S) {
   return true;
 }
 
-/** The block lengths of one line of cells. */
+/** Block lengths of one line. */
 function lineClue(cells) {
   const out = [];
   let run = 0;
@@ -174,10 +148,8 @@ function verify(pz, grid) {
   return true;
 }
 
-/** Line solving to a fixed point on `grid` (changed in place).
- *  `B` is {left} line solves remaining, `S` the shared scratch. Returns
- *  'solved' | 'stuck' | 'contradiction' | 'over' (budget spent). */
-function lineSolve(pz, grid, B, S, dR, dC) {
+/** Line solving to a fixed point. `B` is {left} line solves left. */
+function propagate(pz, grid, B, S, dR, dC) {
   const { w, h, rows, cols } = pz;
   const rowD = dR || new Uint8Array(h).fill(1);
   const colD = dC || new Uint8Array(w).fill(1);
@@ -197,7 +169,7 @@ function lineSolve(pz, grid, B, S, dR, dC) {
       }
       if (unk === 0) continue;
       if (--B.left < 0) return 'over';
-      if (!solveLine(rBuf, rows[y], rOut, S)) return 'contradiction';
+      if (!solveLn(rBuf, rows[y], rOut, S)) return 'contradiction';
       for (let x = 0; x < w; x++) {
         if (rOut[x] !== rBuf[x]) {
           grid[y * w + x] = rOut[x];
@@ -216,7 +188,7 @@ function lineSolve(pz, grid, B, S, dR, dC) {
       }
       if (unk === 0) continue;
       if (--B.left < 0) return 'over';
-      if (!solveLine(cBuf, cols[x], cOut, S)) return 'contradiction';
+      if (!solveLn(cBuf, cols[x], cOut, S)) return 'contradiction';
       for (let y = 0; y < h; y++) {
         if (cOut[y] !== cBuf[y]) {
           grid[y * w + x] = cOut[y];
@@ -238,15 +210,12 @@ function trial(pz, grid, cell, value, B, S) {
   const dC = new Uint8Array(pz.w);
   dR[(cell / pz.w) | 0] = 1;
   dC[cell % pz.w] = 1;
-  return { grid: g, status: lineSolve(pz, g, B, S, dR, dC) };
+  return { grid: g, status: propagate(pz, g, B, S, dR, dC) };
 }
 
-/** Probing on `grid` (changed in place): line solving, then each unknown
- *  cell tried both ways; a contradicting value is ruled out, the cells
- *  both trials agree on are kept. Repeats until a full pass moves
- *  nothing. */
+/** Probing: try each unknown cell both ways; rule out contradicting values, keep agreed cells. */
 function probe(pz, grid, B, S) {
-  let r = lineSolve(pz, grid, B, S);
+  let r = propagate(pz, grid, B, S);
   if (r !== 'stuck') return r;
   for (let moved = true; moved;) {
     moved = false;
@@ -282,7 +251,7 @@ function probe(pz, grid, B, S) {
           }
         }
         if (changed) {
-          r = lineSolve(pz, grid, B, S);
+          r = propagate(pz, grid, B, S);
           if (r !== 'stuck') return r;
         }
       }
@@ -292,8 +261,7 @@ function probe(pz, grid, B, S) {
   return 'stuck';
 }
 
-/** The unknown cell to branch on: the first unknown cell of the line
- *  (row or column) with the fewest unknown cells. */
+/** Branch cell: first unknown cell of the line with fewest unknowns. */
 function branchCell(pz, grid) {
   const { w, h } = pz;
   let best = -1;
@@ -329,13 +297,8 @@ function branchCell(pz, grid) {
   return best;
 }
 
-/** Choose the branch cell by lookahead: try a sample of candidate cells
- *  both ways (line solving only) and pick the one whose weaker side still
- *  settles the most cells. Candidates are the first unknown cells of the
- *  lines with the fewest unknowns. After probing, no trial contradicts
- *  or solves, so every trial is 'stuck' (or 'over'). Returns
- *  {cell, first} or {over: true} or {solvedGrid}. */
-function lookaheadCell(pz, grid, B, S) {
+/** Branch cell by lookahead: sample candidates both ways, pick the one whose weaker side settles most. */
+function lookahead(pz, grid, B, S) {
   const { w, h } = pz;
   const lines = [];
   for (let y = 0; y < h; y++) {
@@ -392,14 +355,9 @@ function lookaheadCell(pz, grid, B, S) {
   return { cell: bestCell, first: bestFirst, score: bestScore };
 }
 
-/** Depth-first search for one solution. `B` is the shared {left} budget.
- *  Every node is settled by probing (line solving + trying each unknown
- *  cell both ways); branching is on the first unknown cell of the most
- *  constrained line, filled first. Probing is what cracks the small and
- *  medium puzzles; the budget cap is what stops the big ones from
- *  eating the whole set. Returns {solved, grid, over}. */
+/** DFS: probe at every node, branch by lookahead. */
 function search(pz, B) {
-  const S = makeScratch(pz);
+  const S = scratch(pz);
   let solution = null;
   let over = false;
   const visit = (grid) => {
@@ -414,7 +372,7 @@ function search(pz, B) {
       solution = grid;
       return;
     }
-    const la = lookaheadCell(pz, grid, B, S);
+    const la = lookahead(pz, grid, B, S);
     if (la.over) {
       over = true;
       return;
@@ -438,17 +396,16 @@ function search(pz, B) {
   return { solved: solution !== null, grid: solution, over };
 }
 
-/** Parse puzzle.txt: "<width> <height>", then one clue line a row and one
- *  a column; an empty line's clue is "0". */
-function parsePuzzle(text) {
+/** Parse puzzle.txt ("W H", row clues, column clues; empty clue is "0"). */
+function parsePz(text) {
   const lines = text.trim().split('\n');
   const [w, h] = lines[0].split(' ').map(Number);
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(' ').map(Number));
   return { w, h, rows: lines.slice(1, 1 + h).map(clue), cols: lines.slice(1 + h, 1 + h + w).map(clue) };
 }
 
-/** A grid as solution.txt text. Unknown cells are written empty. */
-function gridText(pz, grid) {
+/** A grid as solution.txt text (unknowns written empty). */
+function gridTxt(pz, grid) {
   const out = [];
   for (let y = 0; y < pz.h; y++) {
     let s = '';
@@ -458,11 +415,10 @@ function gridText(pz, grid) {
   return out.join('\n') + '\n';
 }
 
-/** Line solving alone, for the fallback grid of a puzzle the search
- *  could not finish. */
-function partialGrid(pz, B) {
+/** Line solving alone, for the fallback grid of an unfinished puzzle. */
+function partial(pz, B) {
   const g = new Int8Array(pz.w * pz.h);
-  lineSolve(pz, g, B, makeScratch(pz));
+  propagate(pz, g, B, scratch(pz));
   return g;
 }
 
@@ -472,12 +428,12 @@ function main() {
   const ids = readdirSync(I).sort();
   const puzzles = ids.map((id) => ({
     id,
-    pz: parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
+    pz: parsePz(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
   }));
   // Smallest first: bank the cheap points before the shared budget goes
   // to the big puzzles.
   puzzles.sort((a, b) => a.pz.w * a.pz.h - b.pz.w * b.pz.h);
-  const B = { left: TOTAL_BUDGET };
+  const B = { left: BUDGET };
   for (const { id, pz } of puzzles) {
     // Small and medium puzzles get a generous cap: probing cracks them
     // fast. Big puzzles get a small one: they are propagation-resistant
@@ -491,10 +447,10 @@ function main() {
     if (r.solved) {
       grid = r.grid;
     } else {
-      grid = partialGrid(pz, { left: 50000 });
+      grid = partial(pz, { left: 50000 });
     }
     mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), gridText(pz, grid));
+    writeFileSync(join(O, id, 'solution.txt'), gridTxt(pz, grid));
   }
 }
 
